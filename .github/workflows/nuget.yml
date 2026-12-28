@@ -14,7 +14,7 @@ on:
       artifact:
         description: Name of the artifact that holds the .nupkg file
         required: true
-        default: nuget-preview
+        default: nuget-package
 
 permissions:
   contents: read
