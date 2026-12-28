@@ -1,0 +1,59 @@
+# Uploads one RiceMath package that a library repository has built. Started by hand only.
+# Sign-in is NuGet Trusted Publishing: no key or password is stored here.
+name: NuGet publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: Library repository that built the package, for example ricemath/ricemath-algebras
+        required: true
+      run_id:
+        description: Run id of that build
+        required: true
+      artifact:
+        description: Name of the artifact that holds the .nupkg file
+        required: true
+        default: nuget-preview
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: nuget
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Only libraries of this organization
+        env:
+          SOURCE: ${{ inputs.repository }}
+        run: |
+          [[ "$SOURCE" =~ ^ricemath/ricemath-[a-z0-9-]+$ ]] || { echo "not a ricemath library: $SOURCE" >&2; exit 1; }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact }}
+          path: pkg
+          repository: ${{ inputs.repository }}
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Show the packages
+        run: |
+          shopt -s nullglob
+          files=(pkg/*.nupkg)
+          [ ${#files[@]} -gt 0 ] || { echo "no .nupkg file in the artifact" >&2; exit 1; }
+          for f in "${files[@]}"; do
+            [[ "$(basename "$f")" == RiceMath.* ]] || { echo "not a RiceMath package: $f" >&2; exit 1; }
+            sha256sum "$f"
+          done
+      - uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
+        id: login
+        with:
+          user: ${{ vars.NUGET_USER }}
+      - name: Upload
+        env:
+          KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: dotnet nuget push "pkg/*.nupkg" --api-key "$KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
