@@ -1,0 +1,165 @@
+# Signs one RiceMath Java package that a library repository has built, and uploads it to Maven Central. Started by hand only.
+# The upload waits in the portal (https://central.sonatype.com/publishing/deployments) until the owner publishes it there.
+# Secrets of the environment maven-central: MAVEN_CENTRAL_USERNAME, MAVEN_CENTRAL_PASSWORD, GPG_PRIVATE_KEY, GPG_PASSPHRASE.
+name: Maven Central upload
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: Library repository that built the package, for example ricemath/ricemath-solar
+        required: true
+      run_id:
+        description: Run id of that build
+        required: true
+      artifact:
+        description: Name of the artifact that holds the pom and the three jars
+        required: true
+        default: maven-package
+      check_only:
+        description: Check the package only, sign and upload nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      name: ${{ steps.files.outputs.name }}
+      version: ${{ steps.files.outputs.version }}
+    steps:
+      - name: Only a finished build of a library of this organization
+        env:
+          SOURCE: ${{ inputs.repository }}
+          RUN: ${{ inputs.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$SOURCE" =~ ^ricemath/ricemath-[a-z0-9-]+$ ]] || { echo "not a ricemath library: $SOURCE" >&2; exit 1; }
+          [[ "$RUN" =~ ^[0-9]+$ ]] || { echo "not a run id" >&2; exit 1; }
+          state=$(gh api "repos/$SOURCE/actions/runs/$RUN" --jq '.conclusion + " " + .event + " " + .head_repository.full_name')
+          [[ "$state" == "success push $SOURCE" || "$state" == "success workflow_dispatch $SOURCE" ]] || { echo "the build is not green or not from the library: $state" >&2; exit 1; }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact }}
+          path: pkg
+          repository: ${{ inputs.repository }}
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Check the files
+        id: files
+        run: |
+          python3 -I - <<'PY'
+          import os, pathlib, re, sys, xml.etree.ElementTree as ET, zipfile
+          pkg = pathlib.Path("pkg")
+          poms = list(pkg.glob("*.pom"))
+          if len(poms) != 1:
+              sys.exit("the artifact must have one .pom file")
+          text = poms[0].read_text(encoding="utf-8")
+          if "<!DOCTYPE" in text or "<!ENTITY" in text:
+              sys.exit("the pom must not have a DOCTYPE or an ENTITY")
+          root, ns = ET.fromstring(text), "{http://maven.apache.org/POM/4.0.0}"
+          def field(path):
+              value = root.findtext("/".join(ns + part for part in path.split("/")))
+              return (value or "").strip()
+          name, version = field("artifactId"), field("version")
+          if field("groupId") != "com.ricemath" or not re.fullmatch(r"ricemath-[a-z0-9-]+", name):
+              sys.exit("not a com.ricemath package")
+          if not re.fullmatch(r"\d+\.\d+\.\d+(-[a-z]+\.\d+)?", version):
+              sys.exit(f"not a release version: {version}")
+          for path in ("name", "description", "url", "licenses/license/name", "developers/developer/name", "scm/url", "scm/connection"):
+              if not field(path):
+                  sys.exit(f"the pom has no {path}")
+          want = {f"{name}-{version}{end}" for end in (".pom", ".jar", "-sources.jar", "-javadoc.jar")}
+          have = {str(p.relative_to(pkg)) for p in pkg.rglob("*") if p.is_file()}
+          if have != want:
+              sys.exit(f"files differ: missing {sorted(want - have)}, extra {sorted(have - want)}")
+          names = zipfile.ZipFile(pkg / f"{name}-{version}.jar").namelist()
+          for platform in ("linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64", "windows-x86_64"):
+              if not any(n.startswith(f"native/{platform}/") and not n.endswith("/") for n in names):
+                  sys.exit(f"the jar has no native library for {platform}")
+          if not any("LICENSE" in n.upper() for n in names):
+              sys.exit("the jar has no licence text")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"name={name}\nversion={version}\n")
+          print(name, version, "is complete")
+          PY
+          (cd pkg && sha256sum -- * && ls -l)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checked-package
+          path: pkg
+          if-no-files-found: error
+
+  upload:
+    needs: check
+    if: ${{ !inputs.check_only }}
+    runs-on: ubuntu-24.04
+    environment: maven-central
+    env:
+      NAME: ${{ needs.check.outputs.name }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Stop when the version is there or a secret is absent
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          for s in MAVEN_CENTRAL_USERNAME MAVEN_CENTRAL_PASSWORD GPG_PRIVATE_KEY GPG_PASSPHRASE; do
+            [ -n "${!s}" ] || { echo "the secret $s is not set in the environment maven-central; nothing was uploaded" >&2; exit 1; }
+          done
+          code=$(curl -s -o /dev/null -w '%{http_code}' "https://repo1.maven.org/maven2/com/ricemath/$NAME/$VERSION/$NAME-$VERSION.pom")
+          [ "$code" = 404 ] || { echo "$NAME $VERSION: Maven Central answers $code, expected 404" >&2; exit 1; }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checked-package
+          path: pkg
+      - name: Sign and make the bundle
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+          dir="bundle/com/ricemath/$NAME/$VERSION"
+          mkdir -p "$dir"
+          cp pkg/* "$dir/"
+          cd "$dir"
+          for f in *.pom *.jar; do
+            gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --armor --detach-sign "$f" 3<<<"$GPG_PASSPHRASE"
+            gpg --batch --verify "$f.asc" "$f"
+            md5sum "$f" | cut -d' ' -f1 > "$f.md5"
+            sha1sum "$f" | cut -d' ' -f1 > "$f.sha1"
+          done
+          cd "$GITHUB_WORKSPACE/bundle"
+          zip -qr ../bundle.zip com
+          rm -rf "$GNUPGHOME"
+      - name: Upload and wait for the checks of Maven Central
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+        run: |
+          token=$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w0)
+          echo "::add-mask::$token"
+          printf 'header = "Authorization: Bearer %s"\n' "$token" > "$RUNNER_TEMP/auth"
+          api=https://central.sonatype.com/api/v1/publisher
+          id=$(curl -sS --fail-with-body -K "$RUNNER_TEMP/auth" -F bundle=@bundle.zip "$api/upload?name=$NAME-$VERSION&publishingType=USER_MANAGED")
+          [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || { echo "unexpected answer: ${id:0:300}" >&2; exit 1; }
+          for _ in $(seq 1 60); do
+            answer=$(curl -sS --fail-with-body -K "$RUNNER_TEMP/auth" -X POST "$api/status?id=$id")
+            state=$(jq -r .deploymentState <<<"$answer")
+            echo "$state"
+            case "$state" in
+              VALIDATED) echo "$NAME $VERSION waits for the owner: https://central.sonatype.com/publishing/deployments" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+              FAILED) jq . <<<"$answer" >&2; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "no result after 10 minutes; look at the portal" >&2
+          exit 1
