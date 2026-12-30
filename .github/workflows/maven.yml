@@ -1,5 +1,6 @@
 # Signs one RiceMath Java package that a library repository has built, and uploads it to Maven Central. Started by hand only.
-# The upload waits in the portal (https://central.sonatype.com/publishing/deployments) until the owner publishes it there.
+# The upload waits in the portal (https://central.sonatype.com/publishing/deployments) until the owner publishes it there,
+# or, with publish on (owner 2026-12-29), Maven Central publishes it when its own checks pass.
 # Secrets of the environment maven-central: MAVEN_CENTRAL_USERNAME, MAVEN_CENTRAL_PASSWORD, GPG_PRIVATE_KEY, GPG_PASSPHRASE.
 name: Maven Central upload
 
@@ -13,9 +14,15 @@ on:
         description: Run id of that build
         required: true
       artifact:
-        description: Name of the artifact that holds the pom and the three jars
-        required: true
-        default: maven-package
+        description: Name of the artifact that holds the pom and the three jars; empty = take the tested jars of the run and set the version
+        default: ''
+      version:
+        description: Version to set, when the artifact name is empty
+        default: ''
+      publish:
+        description: Publish without a click in the portal
+        type: boolean
+        default: false
       check_only:
         description: Check the package only, sign and upload nothing
         type: boolean
@@ -41,8 +48,39 @@ jobs:
           [[ "$SOURCE" =~ ^ricemath/ricemath-[a-z0-9-]+$ ]] || { echo "not a ricemath library: $SOURCE" >&2; exit 1; }
           [[ "$RUN" =~ ^[0-9]+$ ]] || { echo "not a run id" >&2; exit 1; }
           state=$(gh api "repos/$SOURCE/actions/runs/$RUN" --jq '.conclusion + " " + .event + " " + .head_repository.full_name')
+          echo "SHA=$(gh api "repos/$SOURCE/actions/runs/$RUN" --jq .head_sha)" >> "$GITHUB_ENV"
           [[ "$state" == "success push $SOURCE" || "$state" == "success workflow_dispatch $SOURCE" ]] || { echo "the build is not green or not from the library: $state" >&2; exit 1; }
+      - name: Get the source of that build and its files
+        if: inputs.artifact == ''
+        env:
+          SOURCE: ${{ inputs.repository }}
+          RUN: ${{ inputs.run_id }}
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone -q "https://github.com/$GITHUB_REPOSITORY" tool
+          git -C tool checkout -q "$GITHUB_SHA"
+          git init -q source
+          git -C source fetch -q --depth 1 "https://github.com/$SOURCE" "$SHA"
+          git -C source checkout -q FETCH_HEAD
+          gh run download "$RUN" -R "$SOURCE" -D artifacts
+          python3 -I tool/maven_package.py artifacts source pkg "$VERSION"
+      - name: Run the example of java/README.md with the final jar
+        if: inputs.artifact == ''
+        run: |
+          awk '/^```java/{b=1;next} /^```/{if(b)exit} b' source/java/README.md > example.txt
+          class=$(sed -nE 's/.*\bclass ([A-Za-z0-9_]+).*/\1/p' example.txt | head -n 1)
+          [ -n "$class" ] || { echo "java/README.md has no example with a class" >&2; exit 1; }
+          package=$(sed -nE 's/^package ([a-z0-9_.]+);.*/\1/p' example.txt | head -n 1)
+          mkdir -p try/classes
+          mv example.txt "try/$class.java"
+          jar=$(find pkg -name '*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar')
+          for v in 25 24 23 22; do home="JAVA_HOME_${v}_X64"; [ -z "${!home:-}" ] || break; done
+          export PATH="${!home:?the runner has no Java 22 or later}/bin:$PATH"
+          javac -cp "$jar" -d try/classes "try/$class.java"
+          env -i PATH="$PATH" HOME="$HOME" java --enable-native-access=ALL-UNNAMED -cp "$jar:try/classes" "${package:+$package.}$class"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.artifact != ''
         with:
           name: ${{ inputs.artifact }}
           path: pkg
@@ -144,19 +182,22 @@ jobs:
         env:
           MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
           MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          TYPE: ${{ inputs.publish && 'AUTOMATIC' || 'USER_MANAGED' }}
         run: |
           token=$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w0)
           echo "::add-mask::$token"
           printf 'header = "Authorization: Bearer %s"\n' "$token" > "$RUNNER_TEMP/auth"
           api=https://central.sonatype.com/api/v1/publisher
-          id=$(curl -sS --fail-with-body -K "$RUNNER_TEMP/auth" -F bundle=@bundle.zip "$api/upload?name=$NAME-$VERSION&publishingType=USER_MANAGED")
+          id=$(curl -sS --fail-with-body -K "$RUNNER_TEMP/auth" -F bundle=@bundle.zip "$api/upload?name=$NAME-$VERSION&publishingType=$TYPE")
           [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || { echo "unexpected answer: ${id:0:300}" >&2; exit 1; }
           for _ in $(seq 1 60); do
             answer=$(curl -sS --fail-with-body -K "$RUNNER_TEMP/auth" -X POST "$api/status?id=$id")
             state=$(jq -r .deploymentState <<<"$answer")
             echo "$state"
             case "$state" in
-              VALIDATED) echo "$NAME $VERSION waits for the owner: https://central.sonatype.com/publishing/deployments" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+              PUBLISHING|PUBLISHED) echo "$NAME $VERSION is accepted by Maven Central" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+              VALIDATED) [ "$TYPE" = USER_MANAGED ] || { sleep 10; continue; }
+                echo "$NAME $VERSION waits for the owner: https://central.sonatype.com/publishing/deployments" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0 ;;
               FAILED) jq . <<<"$answer" >&2; exit 1 ;;
             esac
             sleep 10
