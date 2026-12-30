@@ -58,6 +58,9 @@ jobs:
           VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          for v in 25 24 23 22; do home="JAVA_HOME_${v}_X64"; [ -z "${!home:-}" ] || break; done
+          echo "${!home:?the runner has no Java 22 or later}/bin" >> "$GITHUB_PATH"
+          export PATH="${!home}/bin:$PATH"
           git clone -q "https://github.com/$GITHUB_REPOSITORY" tool
           git -C tool checkout -q "$GITHUB_SHA"
           git init -q source
@@ -75,8 +78,6 @@ jobs:
           mkdir -p try/classes
           mv example.txt "try/$class.java"
           jar=$(find pkg -name '*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar')
-          for v in 25 24 23 22; do home="JAVA_HOME_${v}_X64"; [ -z "${!home:-}" ] || break; done
-          export PATH="${!home:?the runner has no Java 22 or later}/bin:$PATH"
           javac -cp "$jar" -d try/classes "try/$class.java"
           env -i PATH="$PATH" HOME="$HOME" java --enable-native-access=ALL-UNNAMED -cp "$jar:try/classes" "${package:+$package.}$class"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

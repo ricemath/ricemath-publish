@@ -2,15 +2,20 @@
 """maven_package.py ARTIFACTS SOURCE OUT VERSION: the four files of one library for Maven Central.
 
 The main jar is the jar that passed the replay in the build of the library. Its classes and native libraries stay as they are.
-This tool sets the version, adds the licence texts and NOTICE, and leaves the native libraries out of the sources jar.
+Some builds save only a part of the files. Then this tool makes the absent jar from the Java source of the same commit and from the
+native libraries of that build, byte for byte as they passed the replay. This tool sets the version, adds the licence texts and NOTICE, and leaves the native libraries out of the sources jar.
 """
 import hashlib
 import pathlib
 import re
+import subprocess
 import sys
+import tempfile
 import zipfile
 
 PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64", "windows-x86_64")
+TARGETS = dict(zip(PLATFORMS, ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin",
+                               "aarch64-apple-darwin", "x86_64-pc-windows-msvc")))
 STAMP = (2026, 1, 1, 0, 0, 0)
 
 
@@ -47,6 +52,36 @@ def rewrite(source, target, keep, change, extra):
             z.writestr(info, files[n])
 
 
+def pack(folder, target):
+    with zipfile.ZipFile(target, "w") as z:
+        z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\n\r\n")
+        for p in sorted(p for p in folder.rglob("*") if p.is_file()):
+            z.write(p, p.relative_to(folder).as_posix())
+    return target
+
+
+def make(kind, artifacts, source, work):
+    """Make a jar that the build did not save: main, sources or javadoc."""
+    code = source / "java/src/main/java"
+    files = sorted(str(p) for p in code.rglob("*.java"))
+    folder = work / kind
+    folder.mkdir()
+    print("made here:", kind, "jar")
+    if kind == "sources":
+        return pack(code, work / "sources.jar")
+    if kind == "javadoc":
+        subprocess.run(["javadoc", "--release", "22", "-quiet", "-Xdoclint:none", "-d", str(folder), *files], check=True)
+        return pack(folder, work / "javadoc.jar")
+    subprocess.run(["javac", "--release", "22", "-d", str(folder), *files], check=True)
+    for platform in PLATFORMS:
+        found = [p for p in artifacts.rglob("*") if p.is_file() and re.fullmatch(r"(lib)?ricemath_\w+_capi\.(so|dylib|dll)", p.name)
+                 and (platform in p.as_posix() or TARGETS[platform] in p.as_posix())]
+        library = one(f"native library of {platform}", found)
+        (folder / "native" / platform).mkdir(parents=True)
+        (folder / "native" / platform / library.name).write_bytes(library.read_bytes())
+    return pack(folder, work / "main.jar")
+
+
 def main(artifacts, source, out, version):
     artifacts, source, out = map(pathlib.Path, (artifacts, source, out))
     if not re.fullmatch(r"\d+\.\d+\.\d+(-[a-z]+\.\d+)?", version):
@@ -58,9 +93,10 @@ def main(artifacts, source, out, version):
     pom = pom[:line.start(1)] + version + pom[line.end(1):]
     jars = [p for p in artifacts.rglob("*.jar") if p.name.startswith(name)]
     side = ("-sources.jar", "-javadoc.jar")
-    main_jar = one("main jar", [p for p in jars if not p.name.endswith(side) and is_main(p)])
-    sources = one("sources jar", [p for p in jars if p.name.endswith(side[0])])
-    javadoc = one("javadoc jar", [p for p in jars if p.name.endswith(side[1])])
+    work = pathlib.Path(tempfile.mkdtemp())
+    kinds = {"main": [p for p in jars if not p.name.endswith(side) and is_main(p)],
+             "sources": [p for p in jars if p.name.endswith(side[0])], "javadoc": [p for p in jars if p.name.endswith(side[1])]}
+    main_jar, sources, javadoc = (one(f"{k} jar", v) if v else make(k, artifacts, source, work) for k, v in kinds.items())
     if not any(n.endswith(".java") for n in names(sources)) or "index.html" not in names(javadoc):
         raise SystemExit("the sources jar or the javadoc jar has no content")
     texts = {f"META-INF/{f}": (source / f).read_bytes() for f in ("LICENSE-MIT", "LICENSE-APACHE")}
